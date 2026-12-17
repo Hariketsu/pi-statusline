@@ -248,7 +248,9 @@ export default function piStatusline(pi: ExtensionAPI, options: StatuslineOption
 		const output = message.usage?.output;
 		const failedEmpty =
 			(message.stopReason === "error" || message.stopReason === "aborted") && !(typeof output === "number" && output > 0);
-		if (!failedEmpty) {
+		if (failedEmpty) {
+			tps.cancel();
+		} else {
 			tps.finish(typeof output === "number" ? output : null, Date.now(), {
 				reasoningTokens: typeof message.usage?.reasoning === "number" ? message.usage.reasoning : null,
 				durationMs: typeof message.durationMs === "number" ? message.durationMs : null,

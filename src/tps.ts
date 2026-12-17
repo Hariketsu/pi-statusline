@@ -36,6 +36,8 @@ export interface TpsReading {
 	 * include pre-delta wait/thinking and are shown with a leading "~".
 	 */
 	source: "deltas" | "window" | null;
+	/** True when the rate is an estimate (live chars/4, delta-count fallback, or turn window). */
+	estimated: boolean;
 }
 
 /** Shortest delta span trusted as an isolated decode-rate sample. */
@@ -55,6 +57,7 @@ export function classifyStreamDelta(event: unknown): DeltaOptions | null {
 	if (!event || typeof event !== "object") return null;
 	const ev = event as { type?: unknown; delta?: unknown };
 	const chars = typeof ev.delta === "string" ? ev.delta.length : 0;
+	if (chars <= 0) return null;
 	switch (ev.type) {
 		case "text_delta":
 			return { kind: "text", chars };
@@ -67,6 +70,8 @@ export function classifyStreamDelta(event: unknown): DeltaOptions | null {
 	}
 }
 
+const EMPTY_READING: TpsReading = { tps: null, ttftMs: null, source: null, estimated: false };
+
 export class TpsMeter {
 	private startedAt: number | null = null;
 	private firstDeltaAt: number | null = null;
@@ -74,7 +79,8 @@ export class TpsMeter {
 	private deltas = 0;
 	private chars = 0;
 	private thinkingChars = 0;
-	private reading: TpsReading = { tps: null, ttftMs: null, source: null };
+	private lastCompleted: TpsReading = EMPTY_READING;
+	private reading: TpsReading = EMPTY_READING;
 
 	/** A new assistant message began. */
 	start(now = Date.now()): void {
@@ -84,6 +90,12 @@ export class TpsMeter {
 		this.deltas = 0;
 		this.chars = 0;
 		this.thinkingChars = 0;
+	}
+
+	/** Abort the in-flight turn and restore the last completed reading. */
+	cancel(): TpsReading {
+		this.reading = this.lastCompleted;
+		return this.reading;
 	}
 
 	/** A content-bearing stream delta arrived. Returns the current reading. */
@@ -103,6 +115,7 @@ export class TpsMeter {
 				tps: estTokens / (windowMs / 1000),
 				ttftMs,
 				source: "deltas",
+				estimated: true,
 			};
 		} else {
 			this.reading = { ...this.reading, ttftMs };
@@ -119,18 +132,17 @@ export class TpsMeter {
 	 * fall back to a turn-level window marked `window` (`~`).
 	 */
 	finish(outputTokens: number | null, now = Date.now(), options: FinishOptions = {}): TpsReading {
-		if (outputTokens === 0) return this.reading;
-		const tokens = typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens > 0
-			? outputTokens
-			: this.deltas;
-		if (tokens <= 0) return this.reading;
+		if (outputTokens === 0) return this.cancel();
+		const hasProviderTokens = typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens > 0;
+		const tokens = hasProviderTokens ? outputTokens : this.deltas;
+		if (tokens <= 0) return this.cancel();
 
 		const deltaWindowMs =
 			this.firstDeltaAt !== null && this.lastDeltaAt !== null ? this.lastDeltaAt - this.firstDeltaAt : 0;
 		const ttftMs =
 			this.startedAt !== null && this.firstDeltaAt !== null
 				? this.firstDeltaAt - this.startedAt
-				: this.reading.ttftMs;
+				: this.lastCompleted.ttftMs;
 
 		const rawReasoning =
 			typeof options.reasoningTokens === "number" && Number.isFinite(options.reasoningTokens) && options.reasoningTokens > 0
@@ -140,11 +152,13 @@ export class TpsMeter {
 
 		// 1. Significant silent reasoning happened before streaming: include the silent period.
 		if (unstreamedReasoning && rawReasoning / tokens >= SIGNIFICANT_REASONING_SHARE) {
-			const spanMs = this.silentReasoningWindowMs(now, options.durationMs);
+			const spanMs = this.fallbackWindowMs(now, options.durationMs);
 			if (spanMs > 0) {
-				this.reading = { tps: tokens / (spanMs / 1000), ttftMs, source: "window" };
+				this.reading = { tps: tokens / (spanMs / 1000), ttftMs, source: "window", estimated: true };
+				this.lastCompleted = this.reading;
+				return this.reading;
 			}
-			return this.reading;
+			return this.cancel();
 		}
 
 		// 2. Sustained, measurable content stream: isolate decode rate from delta span.
@@ -152,28 +166,35 @@ export class TpsMeter {
 			// If a small unstreamed reasoning pre-phase preceded a long visible stream,
 			// exclude it from the stream-only numerator so both sides cover the same span.
 			const measuredTokens = unstreamedReasoning && tokens - rawReasoning > 0 ? tokens - rawReasoning : tokens;
-			this.reading = { tps: measuredTokens / (deltaWindowMs / 1000), ttftMs, source: "deltas" };
+			this.reading = {
+				tps: measuredTokens / (deltaWindowMs / 1000),
+				ttftMs,
+				source: "deltas",
+				estimated: !hasProviderTokens,
+			};
+			this.lastCompleted = this.reading;
 			return this.reading;
 		}
 
 		// 3. Short burst, single chunk, or non-streaming turn: fall back to end-to-end window (~).
 		const fallbackMs = this.fallbackWindowMs(now, options.durationMs);
 		if (fallbackMs > 0) {
-			this.reading = { tps: tokens / (fallbackMs / 1000), ttftMs, source: "window" };
+			this.reading = { tps: tokens / (fallbackMs / 1000), ttftMs, source: "window", estimated: true };
+			this.lastCompleted = this.reading;
+			return this.reading;
 		}
-		return this.reading;
-	}
-
-	private silentReasoningWindowMs(now: number, durationMs?: number | null): number {
-		if (this.startedAt !== null && this.lastDeltaAt !== null) {
-			const streamPlusWait = this.lastDeltaAt - this.startedAt;
-			if (streamPlusWait >= MIN_STREAM_WINDOW_MS) return streamPlusWait;
-		}
-		return this.fallbackWindowMs(now, durationMs);
+		return this.cancel();
 	}
 
 	private fallbackWindowMs(now: number, durationMs?: number | null): number {
-		if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0) return durationMs;
+		const hasDuration = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0;
+		if (this.startedAt !== null && this.lastDeltaAt !== null) {
+			const streamPlusWait = this.lastDeltaAt - this.startedAt;
+			if (streamPlusWait >= MIN_STREAM_WINDOW_MS) return streamPlusWait;
+			if (hasDuration) return durationMs;
+			if (streamPlusWait > 0) return streamPlusWait;
+		}
+		if (hasDuration) return durationMs;
 		if (this.startedAt !== null) return Math.max(0, now - this.startedAt);
 		return 0;
 	}
@@ -193,7 +214,7 @@ export class TpsMeter {
 	}
 
 	get estimated(): boolean {
-		return this.reading.source === "window";
+		return this.reading.estimated;
 	}
 }
 

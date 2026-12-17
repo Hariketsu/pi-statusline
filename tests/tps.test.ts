@@ -59,7 +59,7 @@ test("generation ends at the last delta, not at message_end", () => {
 	assert.equal(meter.get().source, "deltas");
 });
 
-test("without usage the delta count is the fallback", () => {
+test("without usage the delta count is the fallback and marked estimated", () => {
 	const meter = new TpsMeter();
 	meter.start(0);
 	meter.delta(100);
@@ -68,12 +68,22 @@ test("without usage the delta count is the fallback", () => {
 	meter.finish(null, 1100);
 	// 3 deltas over 1s
 	assert.equal(meter.get().tps, 3);
+	assert.equal(meter.estimated, true);
 });
 
-test("classifyStreamDelta accepts only content-bearing deltas and ignores lifecycle markers", () => {
+test("classifyStreamDelta accepts only non-empty content-bearing deltas and ignores lifecycle markers", () => {
 	assert.deepEqual(classifyStreamDelta({ type: "text_delta", delta: "hello" }), { kind: "text", chars: 5 });
 	assert.deepEqual(classifyStreamDelta({ type: "thinking_delta", delta: "hmm" }), { kind: "thinking", chars: 3 });
 	assert.deepEqual(classifyStreamDelta({ type: "toolcall_delta", delta: "{\"a\":1}" }), { kind: "toolcall", chars: 7 });
+	for (const empty of [
+		{ type: "text_delta", delta: "" },
+		{ type: "thinking_delta", delta: "" },
+		{ type: "toolcall_delta", delta: "" },
+		{ type: "text_delta" },
+		{ type: "text_delta", delta: 123 },
+	]) {
+		assert.equal(classifyStreamDelta(empty), null, "empty or non-string delta must be ignored");
+	}
 	for (const ignored of ["text_start", "text_end", "thinking_start", "thinking_end", "toolcall_start", "toolcall_end", "done", "error"]) {
 		assert.equal(classifyStreamDelta({ type: ignored }), null, `${ignored} must not count as a delta`);
 	}
@@ -88,9 +98,10 @@ test("live streaming waits for warm-up instead of flashing burst spikes", () => 
 	for (const [t, chars] of [[1, 3], [1.1, 4], [1.5, 5], [2, 6], [2.2, 4], [3, 5]] as const) {
 		assert.equal(meter.delta(t, { kind: "text", chars }).tps, null);
 	}
-	// Once 500ms have elapsed, live rate reflects character throughput calmly.
+	// Once 500ms have elapsed, live rate reflects character throughput calmly and is marked estimated.
 	const live = meter.delta(601, { kind: "text", chars: 20 });
 	assert.ok(live.tps !== null && live.tps > 15 && live.tps < 30, `unexpected live tps: ${live.tps}`);
+	assert.equal(meter.estimated, true);
 });
 
 test("silent server-side reasoning followed by a short burst degrades to turn window (~) instead of spiking", () => {
@@ -119,16 +130,24 @@ test("silent reasoning followed by a >=300ms tool-call burst still aligns the de
 	assert.ok(res.tps !== null && res.tps > 30 && res.tps < 45, `expected ~37t/s, got ${res.tps}`);
 });
 
-test("proxy-buffered non-reasoning burst under 300ms falls back to durationMs (~)", () => {
+test("proxy-buffered non-reasoning burst under 300ms excludes post-delta teardown (~)", () => {
 	const meter = new TpsMeter();
 	meter.start(0);
 	for (let i = 0; i < 12; i++) {
 		meter.delta(2351 + i * 3, { kind: "text", chars: 40 });
 	}
+	// Last delta is at 2384ms; message_end teardown lasts until 2800ms.
 	const res = meter.finish(120, 2400, { reasoningTokens: 0, durationMs: 2800 });
 	assert.equal(res.source, "window");
 	assert.equal(meter.estimated, true);
-	assert.ok(res.tps !== null && Math.abs(res.tps - 120 / 2.8) < 0.1);
+	assert.ok(res.tps !== null && Math.abs(res.tps - 120 / 2.384) < 0.1, `expected ~50.3t/s, got ${res.tps}`);
+
+	// Single delta without durationMs also stops at lastDeltaAt rather than teardown.
+	meter.start(0);
+	meter.delta(200, { kind: "text", chars: 10 });
+	const single = meter.finish(10, 5000);
+	assert.equal(single.source, "window");
+	assert.equal(single.tps, 50);
 });
 
 test("live-streamed reasoning and genuinely fast sustained streams preserve full measured t/s", () => {
@@ -168,17 +187,43 @@ test("minor unstreamed reasoning before a long visible stream does not inflate t
 	assert.ok(res.tps !== null && Math.abs(res.tps - 284 / 9.247) < 0.2, `expected ~30.7t/s, got ${res.tps}`);
 });
 
-test("zero-output turn preserves the previous throughput reading", () => {
+test("zero-output or aborted turn after live streaming restores the previous completed reading", () => {
 	const meter = new TpsMeter();
 	meter.start(0);
 	meter.delta(100);
 	meter.delta(1100);
 	meter.finish(40, 1100);
 	assert.equal(meter.get().tps, 40);
+	assert.equal(meter.estimated, false);
 
+	// Zero-output finish without deltas keeps previous reading.
 	meter.start(2000);
 	meter.finish(0, 2500);
 	assert.equal(meter.get().tps, 40);
+	assert.equal(meter.estimated, false);
+
+	// Stream >500ms so live reading overwrites current value, then abort with output=0.
+	meter.start(3000);
+	meter.delta(3100, { kind: "text", chars: 40 });
+	meter.delta(3400, { kind: "text", chars: 40 });
+	const live = meter.delta(3700, { kind: "text", chars: 40 });
+	assert.ok(live.tps !== null && live.tps !== 40);
+	assert.equal(meter.estimated, true);
+
+	meter.finish(0, 3800);
+	assert.equal(meter.get().tps, 40);
+	assert.equal(meter.get().ttftMs, 100);
+	assert.equal(meter.estimated, false);
+
+	// Explicit cancel() also restores the last completed reading.
+	meter.start(4000);
+	meter.delta(4100, { kind: "text", chars: 40 });
+	meter.delta(4400, { kind: "text", chars: 40 });
+	meter.delta(4700, { kind: "text", chars: 40 });
+	meter.cancel();
+	assert.equal(meter.get().tps, 40);
+	assert.equal(meter.get().ttftMs, 100);
+	assert.equal(meter.estimated, false);
 });
 
 test("fmtTps keeps one decimal only below 100", () => {

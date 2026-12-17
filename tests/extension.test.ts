@@ -160,10 +160,18 @@ test("streaming events ignore lifecycle markers and avoid burst spikes", async (
 	const line = plain(component.render(160)[0] ?? "");
 	assert.match(line, /~6\.9t\/s/, `expected honest ~6.9t/s estimate, got: ${line}`);
 
-	// An error turn with zero output leaves the previous reading untouched.
+	// An aborted turn after live streaming restores the previous completed reading.
 	await host.emit("message_start", { message: { role: "assistant" } });
+	await host.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "a".repeat(80) } });
+	await new Promise((resolve) => setTimeout(resolve, 275));
+	await host.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "b".repeat(80) } });
+	await new Promise((resolve) => setTimeout(resolve, 275));
+	await host.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "c".repeat(80) } });
+	const midStream = plain(component.render(160)[0] ?? "");
+	assert.match(midStream, /~[\d.]+t\/s/, `live stream should show an estimate, got: ${midStream}`);
+	assert.doesNotMatch(midStream, /~6\.9t\/s/, "live stream should replace the prior reading while active");
 	await host.emit("message_end", {
-		message: { role: "assistant", stopReason: "error", durationMs: 50, usage: { output: 0 } },
+		message: { role: "assistant", stopReason: "aborted", durationMs: 600, usage: { output: 0 } },
 	});
 	assert.match(plain(component.render(160)[0] ?? ""), /~6\.9t\/s/);
 });
