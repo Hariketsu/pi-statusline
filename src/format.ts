@@ -31,16 +31,47 @@ export function basename(path: string): string {
 	return cut || normalized || "/";
 }
 
+function charWidth(ch: string): number {
+	const cp = ch.codePointAt(0) ?? 0;
+	if (
+		(cp >= 0x1100 && cp <= 0x115f) ||
+		(cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+		(cp >= 0xac00 && cp <= 0xd7a3) ||
+		(cp >= 0xf900 && cp <= 0xfaff) ||
+		(cp >= 0xfe10 && cp <= 0xfe6f) ||
+		(cp >= 0xff00 && cp <= 0xff60) ||
+		(cp >= 0xffe0 && cp <= 0xffe6) ||
+		(cp >= 0x1f300 && cp <= 0x1faff) ||
+		(cp >= 0x20000 && cp <= 0x3fffd)
+	) {
+		return 2;
+	}
+	return 1;
+}
+
 /**
  * Short model label: drops a vendor prefix and a trailing snapshot date, then
- * cuts to `max` columns. `~/.pi/agent/statusline.json` can override names.
+ * cuts to `max` display columns without splitting surrogate pairs or wide glyphs.
+ * `~/.pi/agent/statusline.json` can override names.
  */
 export function shortModel(id: string | undefined, max = 24): string {
 	if (!id) return "no-model";
 	const tail = id.split("/").filter(Boolean).pop() ?? id;
-	let name = tail.replace(/-\d{8}$/, "");
-	if (name.length > max) name = `${name.slice(0, max - 1)}…`;
-	return name;
+	const name = tail.replace(/-\d{8}$/, "");
+	const chars = Array.from(name);
+	let total = 0;
+	for (const ch of chars) total += charWidth(ch);
+	if (total <= max) return name;
+	let out = "";
+	let width = 0;
+	const budget = Math.max(0, max - 1);
+	for (const ch of chars) {
+		const w = charWidth(ch);
+		if (width + w > budget) break;
+		out += ch;
+		width += w;
+	}
+	return `${out}…`;
 }
 
 function trimZero(value: string): string {

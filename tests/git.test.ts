@@ -31,16 +31,12 @@ test("counts a dirty work tree against HEAD", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-statusline-"));
 	dirs.push(dir);
 	const run = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: "pipe" });
-	try {
-		run("init", "-q");
-		run("config", "user.email", "test@example.com");
-		run("config", "user.name", "test");
-		writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
-		run("add", ".");
-		run("commit", "-qm", "init");
-	} catch {
-		return; // git missing or refusing to run: nothing to assert here
-	}
+	run("init", "-q");
+	run("config", "user.email", "test@example.com");
+	run("config", "user.name", "test");
+	writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
+	run("add", ".");
+	run("commit", "-qm", "init");
 
 	const stats = new DiffStats(0);
 	await stats.refresh(dir);

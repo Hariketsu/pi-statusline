@@ -48,7 +48,12 @@ function git(cwd: string, args: string[]): Promise<string | null> {
 		execFile(
 			"git",
 			["--no-optional-locks", "-C", cwd, ...args],
-			{ timeout: 4000, maxBuffer: 1 << 20, windowsHide: true },
+			{
+				timeout: 4000,
+				maxBuffer: 1 << 20,
+				windowsHide: true,
+				env: { ...process.env, LC_ALL: "C", LANG: "C" },
+			},
 			(error, stdout) => resolve(error ? null : String(stdout)),
 		);
 	});

@@ -40,4 +40,7 @@ test("shortModel keeps the last path segment and drops snapshot dates", () => {
 	assert.equal(shortModel("provider/chat-model"), "chat-model");
 	assert.equal(shortModel(undefined), "no-model");
 	assert.ok(shortModel("a".repeat(40)).length <= 24);
+	// Wide CJK glyphs (2 cols each) and emoji surrogate pairs must not overflow or split
+	assert.equal(shortModel("深度求索模型测试名称", 9), "深度求索…");
+	assert.equal(shortModel("🚀🔥✨🎉💡", 5), "🚀🔥…");
 });
