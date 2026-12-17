@@ -38,7 +38,7 @@ test("counts a dirty work tree against HEAD", async () => {
 	run("add", ".");
 	run("commit", "-qm", "init");
 
-	const stats = new DiffStats(0);
+	const stats = new DiffStats(60_000);
 	await stats.refresh(dir);
 	assert.deepEqual(stats.get(dir), {
 		repo: true,
@@ -60,7 +60,7 @@ test("counts a dirty work tree against HEAD", async () => {
 test("reports nothing outside a repository", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-statusline-plain-"));
 	dirs.push(dir);
-	const stats = new DiffStats(0);
+	const stats = new DiffStats(60_000);
 	await stats.refresh(dir);
 	assert.equal(stats.get(dir).repo, false);
 	assert.equal(stats.get(dir).insertions, 0);
